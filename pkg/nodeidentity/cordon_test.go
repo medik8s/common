@@ -293,6 +293,88 @@ func TestPatchUnschedulableWithAnnotationsValidatesIdentity(t *testing.T) {
 	}
 }
 
+func TestPatchUnschedulableWithAnnotationsAtVersion(t *testing.T) {
+	pki := newTestPKI(t)
+	cert, key := pki.writeClientPair(t, "system:node:worker-1", time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	fake := newFakeNodeAPI("worker-1", "uid-1")
+	srv := pki.newTestServer(t, fake.handler())
+	c := pki.newTestClient(t, srv.URL, "worker-1", "uid-1", cert, key)
+
+	snapshot, err := c.GetOwnNode(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	n, err := c.PatchUnschedulableWithAnnotationsAtVersion(context.Background(), true,
+		snapshot.Metadata.ResourceVersion, map[string]string{"sbr.medik8s.io/rejoin-cordon": "incident-7"})
+	if err != nil {
+		t.Fatalf("PatchUnschedulableWithAnnotationsAtVersion: %v", err)
+	}
+	if !n.Spec.Unschedulable {
+		t.Fatal("response does not report spec.unschedulable=true")
+	}
+	if got := n.Metadata.Annotations["sbr.medik8s.io/rejoin-cordon"]; got != "incident-7" {
+		t.Fatalf("response annotations = %v, want the rejoin-cordon key", n.Metadata.Annotations)
+	}
+	if !fake.unschedulable() {
+		t.Fatal("fake did not store the cordon")
+	}
+	if got, ok := fake.annotation("sbr.medik8s.io/rejoin-cordon"); !ok || got != "incident-7" {
+		t.Fatalf("stored annotation = %q, %v; want incident-7", got, ok)
+	}
+}
+
+func TestPatchUnschedulableWithAnnotationsAtVersionConflict(t *testing.T) {
+	// A retry must never land on a Node revision a release protocol touched:
+	// a stale resourceVersion fails the whole write, cordon and annotation
+	// together, and the caller must re-read before it retries.
+	pki := newTestPKI(t)
+	cert, key := pki.writeClientPair(t, "system:node:worker-1", time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	fake := newFakeNodeAPI("worker-1", "uid-1")
+	srv := pki.newTestServer(t, fake.handler())
+	c := pki.newTestClient(t, srv.URL, "worker-1", "uid-1", cert, key)
+
+	snapshot, err := c.GetOwnNode(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake.bumpRV() // a release protocol changes the Node after the snapshot
+
+	_, err = c.PatchUnschedulableWithAnnotationsAtVersion(context.Background(), true,
+		snapshot.Metadata.ResourceVersion, map[string]string{"sbr.medik8s.io/rejoin-cordon": "incident-7"})
+	if !errors.Is(err, nodeidentity.ErrConflict) {
+		t.Fatalf("expected ErrConflict on a stale resourceVersion, got %v", err)
+	}
+	if fake.unschedulable() {
+		t.Fatal("the cordon was applied despite the stale precondition")
+	}
+	if _, ok := fake.annotation("sbr.medik8s.io/rejoin-cordon"); ok {
+		t.Fatal("the annotation was applied despite the stale precondition")
+	}
+}
+
+func TestPatchUnschedulableWithAnnotationsAtVersionValidatesIdentity(t *testing.T) {
+	// The UID precondition stays in force alongside the resourceVersion one:
+	// a replaced Node object fails with 422 before the cordon OR the
+	// annotations are applied.
+	pki := newTestPKI(t)
+	cert, key := pki.writeClientPair(t, "system:node:worker-1", time.Now().Add(-time.Hour), time.Now().Add(time.Hour))
+	fake := newFakeNodeAPI("worker-1", "uid-replaced")
+	srv := pki.newTestServer(t, fake.handler())
+	c := pki.newTestClient(t, srv.URL, "worker-1", "uid-original", cert, key)
+
+	if _, err := c.PatchUnschedulableWithAnnotationsAtVersion(context.Background(), true,
+		fake.resourceVersion(), map[string]string{"sbr.medik8s.io/rejoin-cordon": "incident-7"}); !errors.Is(err, nodeidentity.ErrNodeNameMismatch) {
+		t.Fatalf("want ErrNodeNameMismatch for a replaced Node, got %v", err)
+	}
+	if fake.unschedulable() {
+		t.Fatal("cordon must not be stored when the UID precondition fails")
+	}
+	if _, ok := fake.annotation("sbr.medik8s.io/rejoin-cordon"); ok {
+		t.Fatal("annotation must not be stored when the UID precondition fails")
+	}
+}
+
 func TestPatchStagingCommitsOnlyPermittedPersistentWrites(t *testing.T) {
 	// A dry-run or refused patch must leave the stored state untouched, while
 	// a dry-run response carries the proposed annotations and cordon. The
